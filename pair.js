@@ -42,22 +42,12 @@ function randomMegaId(len = 6, numLen = 4) {
   return `${out}${number}`;
 }
 
-/**
- * Accepts different MEGA link formats:
- *  - https://mega.nz/file/<id>#<key>
- *  - https://mega.nz/#!<id>!<key>
- */
 function parseMegaLink(url) {
   if (!url) return null;
-
-  // new format
   let m = String(url).match(/mega\.nz\/file\/([^#/?]+)#([^\s]+)/i);
   if (m) return { id: m[1], key: m[2] };
-
-  // old format
   m = String(url).match(/mega\.nz\/#!([^!/?]+)!([^\s]+)/i);
   if (m) return { id: m[1], key: m[2] };
-
   return null;
 }
 
@@ -66,19 +56,20 @@ router.get('/', async (req, res) => {
 
   if (!num) {
     return res.status(400).send({
-      error: 'Missing number query param. Example: /code?number=226XXXXXXXX'
+      error: 'Missing number query param. Example: /?number=226XXXXXXXX'
     });
   }
 
-  // Always use an absolute path so Render/Katabump CWD doesn't break it
-  const authDir = path.join(process.cwd(), 'auth_info_baileys');
-  await removeDir(authDir);
+  // ✅ IMPORTANT: dossier auth UNIQUE par requête (évite suppression/conflit)
+  const authDir = path.join(process.cwd(), 'auth_tmp', `${Date.now()}_${Math.random().toString(16).slice(2)}`);
+  await fs.mkdirp(authDir);
 
   // Normalize number: keep only digits
   num = String(num).replace(/[^0-9]/g, '');
   const phone = pn('+' + num);
 
   if (!phone.isValid()) {
+    await removeDir(authDir);
     return res.status(400).send({
       error: 'Invalid phone number. Use full international format, e.g. 226XXXXXXXX'
     });
@@ -87,128 +78,140 @@ router.get('/', async (req, res) => {
   // e164 digits without +
   num = phone.getNumber('e164').replace('+', '');
 
-  let tries = 0;
   let pairingCodeSent = false;
+  let finished = false;
 
-  const runSession = async () => {
-    tries += 1;
+  const finish = async (sock) => {
+    if (finished) return;
+    finished = true;
+    try { await delay(400); } catch {}
+    try { sock?.end?.(); } catch {}
+    await removeDir(authDir);
+  };
 
-    try {
-      const { state, saveCreds } = await useMultiFileAuthState(authDir);
-      const { version } = await fetchLatestBaileysVersion();
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    const { version } = await fetchLatestBaileysVersion();
 
-      const sock = makeWASocket({
-        version,
-        auth: {
-          creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'fatal' }))
-        },
-        printQRInTerminal: false,
-        logger: pino({ level: 'fatal' }),
-        browser: Browsers.windows('Chrome'),
-        markOnlineOnConnect: false
-      });
+    const sock = makeWASocket({
+      version,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'fatal' }))
+      },
+      printQRInTerminal: false,
+      logger: pino({ level: 'fatal' }),
+      browser: Browsers.windows('Chrome'),
+      markOnlineOnConnect: false,
 
-      sock.ev.on('creds.update', saveCreds);
+      // ✅ Render-friendly (évite “Connexion… puis erreur”)
+      connectTimeoutMs: 60_000,
+      defaultQueryTimeoutMs: 60_000,
+      keepAliveIntervalMs: 20_000
+    });
 
-      sock.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
-        if (connection === 'open') {
-          // Wait a bit for creds to be saved
-          await delay(800);
+    sock.ev.on('creds.update', saveCreds);
+
+    // Sécurité: si ça reste bloqué trop longtemps, on nettoie
+    const hardTimeout = setTimeout(() => finish(sock), 120_000);
+
+    sock.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
+      if (connection === 'open') {
+        try {
+          // ✅ attendre plus longtemps pour être sûr que creds sont écrits
+          await delay(1500);
 
           const credsFile = path.join(authDir, 'creds.json');
-          if (!(await fs.pathExists(credsFile))) return;
+          if (!(await fs.pathExists(credsFile))) {
+            // si pas de creds, on n’éteint pas tout de suite
+            await delay(1500);
+          }
+
+          if (!(await fs.pathExists(credsFile))) {
+            clearTimeout(hardTimeout);
+            return await finish(sock);
+          }
 
           try {
             const id = randomMegaId();
-            const megaLink = await megaUpload(fs.createReadStream(credsFile), `${id}.json`);
+            // ✅ passe le JSON en Buffer (plus fiable que stream sur certains hosts)
+            const credsText = await fs.readFile(credsFile, 'utf-8');
+            const megaLink = await megaUpload(Buffer.from(credsText), `${id}.json`);
 
             const parsed = parseMegaLink(megaLink);
             if (!parsed) throw new Error('MEGA link format not recognized');
 
-            // Session format used by your bot downloader
             const sessionId = `nova~${parsed.id}#${parsed.key}`;
 
             const userJid = jidNormalizedUser(num + '@s.whatsapp.net');
             const m1 = await sock.sendMessage(userJid, { text: sessionId });
             await sock.sendMessage(userJid, { text: MESSAGE, quoted: m1 });
           } catch (err) {
-            // If MEGA creds are missing/wrong, tell the user in a friendly way
             try {
               const userJid = jidNormalizedUser(num + '@s.whatsapp.net');
               await sock.sendMessage(userJid, {
                 text:
                   '❌ Impossible d’uploader la session sur MEGA.\n' +
-                  '➡️ Vérifie MEGA_EMAIL et MEGA_PASSWORD dans Render (Environment Variables).\n' +
-                  'Détails: ' +
-                  String(err?.message || err)
+                  '➡️ Vérifie MEGA_EMAIL et MEGA_PASSWORD.\n' +
+                  'Détails: ' + String(err?.message || err)
               });
             } catch {}
           } finally {
-            await delay(500);
-            await removeDir(authDir);
-            try { sock.end?.(); } catch {}
+            clearTimeout(hardTimeout);
+            await finish(sock);
           }
-        }
-
-        if (connection === 'close') {
-          const code = lastDisconnect?.error?.output?.statusCode;
-
-          // 401 = logged out (session invalid)
-          if (code === 401) {
-            await removeDir(authDir);
-            try { sock.end?.(); } catch {}
-            return;
-          }
-
-          // Avoid infinite loops: retry only once if we haven't sent the pairing code yet
-          if (!pairingCodeSent && tries < 2) {
-            await delay(1200);
-            await runSession();
-          } else {
-            await removeDir(authDir);
-            try { sock.end?.(); } catch {}
-          }
-        }
-      });
-
-      // Pairing code
-      if (!sock.authState.creds.registered) {
-        await delay(1200);
-        try {
-          let code = await sock.requestPairingCode(num);
-          code = code?.match(/.{1,4}/g)?.join('-') || code;
-
-          pairingCodeSent = true;
-          if (!res.headersSent) res.send({ code });
-        } catch (err) {
-          if (!res.headersSent) {
-            res.status(503).send({
-              error:
-                'Failed to get pairing code. If this keeps happening, WhatsApp may be blocking the server IP.',
-              details: String(err?.message || err)
-            });
-          }
-          await removeDir(authDir);
-          try { sock.end?.(); } catch {}
+        } catch {
+          clearTimeout(hardTimeout);
+          await finish(sock);
         }
       }
-    } catch (err) {
-      console.error('Fatal error:', err);
-      await removeDir(authDir);
-      if (!res.headersSent) {
-        res.status(503).send({
-          error: 'Service Unavailable',
-          details: String(err?.message || err)
-        });
+
+      if (connection === 'close') {
+        const code = lastDisconnect?.error?.output?.statusCode;
+        // 401 logged out
+        if (code === 401) {
+          clearTimeout(hardTimeout);
+          return await finish(sock);
+        }
+
+        // Si le code n’a jamais été envoyé, on renvoie une erreur claire
+        if (!pairingCodeSent && !res.headersSent) {
+          res.status(503).send({
+            error: 'Connection closed before pairing finished (try again).',
+            statusCode: code || 'unknown'
+          });
+        }
+
+        clearTimeout(hardTimeout);
+        await finish(sock);
       }
+    });
+
+    // Pairing code
+    if (!sock.authState.creds.registered) {
+      await delay(1200);
+
+      let code = await sock.requestPairingCode(num);
+      code = code?.match(/.{1,4}/g)?.join('-') || code;
+
+      pairingCodeSent = true;
+      if (!res.headersSent) res.send({ code });
+    } else {
+      // déjà enregistré -> on renvoie un message
+      if (!res.headersSent) res.send({ ok: true, message: 'Already registered' });
     }
-  };
-
-  await runSession();
+  } catch (err) {
+    await removeDir(authDir);
+    if (!res.headersSent) {
+      res.status(503).send({
+        error: 'Service Unavailable',
+        details: String(err?.message || err)
+      });
+    }
+  }
 });
 
-// Don't crash the server on noisy errors
+// Ne pas faire crash le serveur
 process.on('uncaughtException', (err) => {
   const e = String(err);
   const ignore = [
